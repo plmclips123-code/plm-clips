@@ -1,0 +1,12 @@
+[Unit]
+Description=PLM Clips - Chequeo mediodia (12:00)
+After=network.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/plm_clips
+Environment=PATH=/home/ubuntu/plm_clips/venv/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/ubuntu/plm_clips/venv/bin/python /home/ubuntu/plm_clips/run_check.py noon
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,12 @@
+[Unit]
+Description=Timer para chequeo mediodia (12:00 Argentina)
+Requires=plm_clips-noon.service
+
+[Timer]
+OnCalendar=*-*-* 12:00:00
+Timezone=America/Argentina/Buenos_Aires
+Persistent=true
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target

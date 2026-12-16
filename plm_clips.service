@@ -1,0 +1,15 @@
+[Unit]
+Description=PLM Clips - Generador automático de Reels
+After=network.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/plm_clips
+Environment=PATH=/home/ubuntu/plm_clips/venv/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/ubuntu/plm_clips/venv/bin/python /home/ubuntu/plm_clips/run_check.py ${RUN_TYPE}
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

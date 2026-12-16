@@ -1,0 +1,12 @@
+[Unit]
+Description=Timer para chequeo medianoche (00:00 Argentina)
+Requires=plm_clips-midnight.service
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+Timezone=America/Argentina/Buenos_Aires
+Persistent=true
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target
