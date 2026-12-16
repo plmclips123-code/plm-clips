@@ -3,4 +3,4 @@ requests==2.32.3
 python-dotenv==1.0.1
 apscheduler==3.10.4
 boto3==1.35.0
-libsql-client==0.14.0
+libsql-client==0.3.1
