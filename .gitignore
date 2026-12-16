@@ -1,0 +1,39 @@
+# Environment variables (secrets)
+.env
+*.env
+
+# Local database
+state.db
+*.db
+*.sqlite
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Local clips (generated files)
+clips/
+logs/
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Test / temp files
+*.b64
+*.bak
+*.tmp
+write_*.py
+fix_*.py
+modify_*.py
+out.txt
+output.txt
+run_check.py
+test_imports*.py
