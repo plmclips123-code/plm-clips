@@ -17,7 +17,7 @@ try:
      TURSO_AVAILABLE = True
 except ImportError:
      TURSO_AVAILABLE = False
-     import sqlite3
+import sqlite3
 
 _lock = threading.Lock()
 
