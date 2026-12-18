@@ -3,6 +3,7 @@ import os
 sys.path.insert(0, os.path.dirname(__file__))
 
 import os
+import tempfile
 import subprocess
 import json
 import logging
@@ -48,7 +49,17 @@ def download_video(video_id: str, url: str) -> Optional[str]:
         "merge_output_format": "mp4",
         "quiet": False,
         "nocheckcertificate": True,
+        "extract_flat": False,
     }
+    # Use YouTube cookies from GitHub secret if available
+    youtube_cookies = os.environ.get("YOUTUBE_COOKIES")
+    cookies_file = None
+    if youtube_cookies:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as tf:
+            tf.write(youtube_cookies)
+            cookies_file = tf.name
+        ydl_opts["cookiefile"] = cookies_file
+        logger.info("Usando cookies de YouTube desde variable de entorno")
     logger.info("Descargando video {}...".format(video_id))
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -56,6 +67,12 @@ def download_video(video_id: str, url: str) -> Optional[str]:
     except Exception as e:
         logger.error("Error descargando video: {}".format(e))
         return None
+    finally:
+        if youtube_cookies and cookies_file:
+            try:
+                os.unlink(cookies_file)
+            except:
+                pass
     for f in config.CLIPS_DIR.glob("{}_full.*".format(video_id)):
         if f.suffix in [".mp4", ".mkv", ".webm", ".mov"]:
             logger.info("Video descargado: {}".format(f))
