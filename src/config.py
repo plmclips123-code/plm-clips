@@ -1,4 +1,5 @@
 import os
+import shutil
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -64,6 +65,10 @@ class Config:
             if not cls.FFPROBE_PATH or not os.path.exists(cls.FFPROBE_PATH): errors.append('FFprobe no encontrado en ' + cls.FFPROBE_PATH)
         # En GitHub Actions el runner es efimero: Turso y R2 son obligatorios
         if cls.GITHUB_ACTIONS:
+            if not shutil.which('ffmpeg'):
+                errors.append('ffmpeg no encontrado en el runner')
+            if not shutil.which('ffprobe'):
+                errors.append('ffprobe no encontrado en el runner')
             if not cls.TURSO_ENABLED:
                 errors.append('TURSO_DATABASE_URL y TURSO_AUTH_TOKEN son obligatorios en GitHub Actions')
             if not cls.R2_ENABLED:
