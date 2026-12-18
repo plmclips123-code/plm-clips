@@ -51,8 +51,10 @@ def download_video(video_id: str, url: str) -> Optional[str]:
         "nocheckcertificate": True,
         "extract_flat": False,
     }
-    # Use YouTube cookies from GitHub secret if available
+    # DEBUG: check if env var exists
     youtube_cookies = os.environ.get("YOUTUBE_COOKIES")
+    logger.info("YOUTUBE_COOKIES env var: %s", "SET (len=%d)" % len(youtube_cookies) if youtube_cookies else "NOT SET")
+    # Use YouTube cookies from GitHub secret if available
     cookies_file = None
     if youtube_cookies:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as tf:
