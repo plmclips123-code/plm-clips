@@ -2,7 +2,6 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(__file__))
 
-import os
 os.environ["AWS_CA_BUNDLE"] = ""
 os.environ["REQUESTS_CA_BUNDLE"] = ""
 
@@ -33,42 +32,48 @@ def get_r2_client():
 
 def upload_clip_to_r2(local_path, video_id, clip_number):
     """
-    Sube un clip a Cloudflare R2 y retorna la URL pública.
+    Sube un clip a Cloudflare R2 y retorna la URL publica.
     Returns None si falla.
     """
     if not config.R2_ENABLED:
         logger.warning("R2 no habilitado, saltando subida")
         return None
-    
+
+    if not local_path or not os.path.exists(local_path):
+        logger.error("No existe el archivo local a subir: {}".format(local_path))
+        return None
+
     try:
         client = get_r2_client()
         filename = Path(local_path).name
         key = "clips/{}/{}".format(video_id, filename)
-        
-        logger.info("Subiendo a R2: {}".format(key))
+
+        logger.info("Subiendo a R2: {} ({:.1f} MB)".format(key, os.path.getsize(local_path) / (1024 * 1024)))
+        # R2 no soporta ACLs (el header x-amz-acl devuelve NotImplemented).
+        # La exposicion publica se configura en el bucket (r2.dev o dominio propio).
         client.upload_file(
             local_path,
             config.R2_BUCKET_NAME,
             key,
-            ExtraArgs={"ContentType": "video/mp4", "ACL": "public-read"}
+            ExtraArgs={"ContentType": "video/mp4"}
         )
-        
+
         public_url = "{}/{}".format(config.R2_PUBLIC_URL.rstrip("/"), key)
         logger.info("Subido a R2: {}".format(public_url))
         return public_url
-        
+
     except Exception as e:
         logger.error("Error subiendo a R2: {}".format(e))
         return None
 
 
-def delete_clip_from_r2(video_id, clip_name):
+def delete_clip_from_r2(video_id, filename):
     """Elimina un clip de R2 (opcional, para limpieza)"""
     if not config.R2_ENABLED:
         return False
     try:
         client = get_r2_client()
-        key = "clips/{}/{}".format(video_id, clip_name)
+        key = "clips/{}/{}".format(video_id, Path(filename).name)
         client.delete_object(Bucket=config.R2_BUCKET_NAME, Key=key)
         logger.info("Eliminado de R2: {}".format(key))
         return True

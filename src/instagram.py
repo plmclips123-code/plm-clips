@@ -20,6 +20,18 @@ class InstagramAPIError(Exception):
     pass
 
 
+def _error_details(data: Dict) -> str:
+    """Arma un mensaje de error legible con los datos que devuelve la Graph API"""
+    err = data.get("error", {})
+    msg = err.get("message", "Error desconocido")
+    parts = [msg]
+    if err.get("code") is not None:
+        parts.append("code={}".format(err.get("code")))
+    if err.get("error_subcode") is not None:
+        parts.append("subcode={}".format(err.get("error_subcode")))
+    return " | ".join(parts)
+
+
 def upload_reel(
     video_path: str,
     caption: str,
@@ -44,8 +56,7 @@ def upload_reel(
     data = resp.json()
     
     if "id" not in data:
-        error_msg = data.get("error", {}).get("message", "Error desconocido")
-        raise InstagramAPIError("Error creando contenedor: {}".format(error_msg))
+        raise InstagramAPIError("Error creando contenedor: {}".format(_error_details(data)))
     
     container_id = data["id"]
     logger.info("Contenedor creado: {}".format(container_id))
@@ -53,7 +64,7 @@ def upload_reel(
     # 2. Polling para esperar a que el video se procese
     status_url = "{}/{}".format(config.IG_GRAPH_URL, container_id)
     status_params = {
-        "fields": "status_code",
+        "fields": "status_code,status",
         "access_token": access_token,
     }
     
@@ -67,7 +78,7 @@ def upload_reel(
         if status == "FINISHED":
             break
         elif status in ["ERROR", "EXPIRED"]:
-            raise InstagramAPIError("Error procesando video: {}".format(status))
+            raise InstagramAPIError("Error procesando video: {} ({})".format(status, data.get("status", "")))
     else:
         raise InstagramAPIError("Timeout esperando procesamiento del video")
     
@@ -83,8 +94,7 @@ def upload_reel(
     data = resp.json()
     
     if "id" not in data:
-        error_msg = data.get("error", {}).get("message", "Error desconocido")
-        raise InstagramAPIError("Error publicando: {}".format(error_msg))
+        raise InstagramAPIError("Error publicando: {}".format(_error_details(data)))
     
     media_id = data["id"]
     

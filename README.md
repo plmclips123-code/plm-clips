@@ -2,14 +2,14 @@
 
 Sistema 100% automático que:
 1. **Busca** el video más reciente del canal YouTube "Paren la Mano" (UCulzKEqyE73gXCUqTimbP4A)
-2. **Descarga** el video completo con yt-dlp
-3. **Analiza** y **recorta** 4 clips verticales 9:16 (1080x1920, 60s) en posiciones estratégicas
-4. **Sube** los clips a Cloudflare R2 (URL pública HTTPS)
-5. **Publica** como Reels en Instagram @plmclips123 vía Graph API oficial
+2. **Descarga** el video completo con yt-dlp (con cookies de YouTube)
+3. **Analiza** y **recorta** hasta 4 clips verticales 9:16 (1080x1920, 60s) sin solaparse
+4. **Sube** TODOS los clips a Cloudflare R2 (URL pública HTTPS) al momento de generarlos
+5. **Publica** como Reels en Instagram vía Graph API oficial: 2 clips a las 00:00 y 2 clips a las 12:00 (hora Argentina)
 6. **Notifica** por email en cada etapa: INTENTO → PUBLICADO (con link directo) / ERROR
-7. **Persiste** estado en Turso (libSQL) para evitar duplicados entre ejecuciones
+7. **Persiste** estado en Turso (SQL over HTTP) para evitar duplicados entre ejecuciones
 
-**Costo: USD 0** — GitHub Actions (gratis repos públicos) + Cloudflare R2 (10GB gratis) + Turso (9GB gratis) + Instagram Graph API (gratis)
+**Costo: USD 0** — GitHub Actions (gratis en repos públicos) + Cloudflare R2 (10GB gratis) + Turso (gratis) + Instagram Graph API (gratis)
 
 ---
 
@@ -20,7 +20,7 @@ Sistema 100% automático que:
 | **Midnight** | 00:00 | 03:00 | Clips 1 y 2 del video más reciente |
 | **Noon** | 12:00 | 15:00 | Clips 3 y 4 del mismo video (o 1 y 2 si hay video nuevo) |
 
-**Total: 4 Reels/día** — Si no hay video nuevo a las 12:00, continua con el video de medianoche.
+**Total: 4 Reels/día**. Si un clip falla, se reintenta en el próximo chequeo (hasta 3 intentos).
 
 ---
 
@@ -28,14 +28,14 @@ Sistema 100% automático que:
 
 Para un video de duración `D` segundos:
 
-| Clip | Inicio | Fin | Justificación |
-|------|--------|-----|---------------|
-| 1 | 2:00 (120s) | 3:00 | Skip intro, primer tema desarrollado |
-| 2 | 25% × D | +60s | Primer tercio de contenido sustancial |
-| 3 | 50% × D | +60s | Mitad del video, suele haber giro/tema central |
-| 4 | 75% × D | +60s | Último tercio, conclusiones/remate |
+| Clip | Inicio | Fin |
+|------|--------|-----|
+| 1 | 2:00 (120s) | +60s |
+| 2 | 25% × D | +60s |
+| 3 | 50% × D | +60s |
+| 4 | 75% × D | +60s |
 
-**Regla:** Solo se crea clip si dura ≥15s. Nunca se repite ni solapa fragmento ya publicado.
+**Regla:** Solo se crea clip si dura ≥15s. Si un candidato se solapa con otro clip, se descarta.
 
 ---
 
@@ -45,128 +45,99 @@ Para un video de duración `D` segundos:
 |------|--------|--------|
 | **INTENTO** | `[PLM Clips] Iniciando publicacion - Clip X (midnight/noon)` | Al empezar a procesar cada clip |
 | **PUBLICADO ✅** | `[PLM Clips] PUBLICADO - Clip X (midnight/noon)` | **Con link directo al Reel** |
-| **ERROR ❌** | `[PLM Clips] ERROR - Clip X (midnight/noon)` | Etapa fallida + detalle + acción |
-| **RESUMEN** | `[PLM Clips] Resumen Midnight/Noon - COMPLETADO` | Fin de cada chequeo (2 clips) |
+| **ERROR ❌** | `[PLM Clips] ERROR - Clip X (midnight/noon)` | Etapa fallida + detalle |
+| **RESUMEN** | `[PLM Clips] Resumen Midnight/Noon - COMPLETADO` | Fin de cada chequeo |
 
 ---
 
-## 🚀 Deploy paso a paso (solo una vez)
-
-### 1. Cuenta Turso (base de datos persistente)
-```bash
-# En https://turso.tech
-# 1. Sign up / Login
-# 2. Create database: nombre "plm-clips", región más cercana
-# 3. Click en la DB → "Show connection details"
-# 4. Copiar: TURSO_DATABASE_URL (libsql://...) y TURSO_AUTH_TOKEN (eyJ...)
-```
-
-### 2. Repo GitHub público
-```bash
-cd C:\ffmpeg-bin\plm_clips
-git init
-git add .
-git commit -m "PLM Clips: automated reels generator"
-git branch -M main
-git remote add origin https://github.com/TU-USUARIO/plm-clips.git
-git push -u origin main
-```
-
-### 3. Secrets en GitHub (Settings → Secrets → Actions → New repository secret)
+## 🔑 Secrets en GitHub (Settings → Secrets → Actions)
 
 | Secret | Valor |
 |--------|-------|
-| `IG_ACCESS_TOKEN` | `EAAaAEORLbOsBTFiUvy8e5ZBnNNW7ZAfverp4EwZA1yOZBlZADdzkLiSZBYOGEOkRQ11UQVzUf2qJ786FZAxs3zUivGd89OOE2n9q2LAalAtZAPIuMM4oWRX0vh6YhtfYG7cdcWRuvGZBdGZAMbNcyaHatvO2IFlDY9B4e6MsZA84oAToFWCT5XuYlw8F2XXja9sUmVRT4aGZBwBVetMZCrmy3l0Wsn8OuxwJba5uqu99gtlkBYhWhZAiu9MAZDZD` |
-| `IG_USER_ID` | `17841453285360083` |
-| `GMAIL_APP_PASSWORD` | `qdob kdmz yyix upkc` |
-| `EMAIL_TO` | `albertalsegundo@gmail.com` |
-| `R2_ACCOUNT_ID` | `b9d5c8573a1f7050f590f75dc9cb2e5d` |
-| `R2_ACCESS_KEY_ID` | `b4533f811324bdad8315e3b9912fe27b` |
-| `R2_SECRET_ACCESS_KEY` | `9647e53e22143118d2fcb797c72ee724880e37e86e59a3ce3270d6f368af2a30` |
-| `R2_BUCKET_NAME` | `plm-clips` |
-| `R2_PUBLIC_URL` | `https://pub-87ef4f05a02a4de98c10f2713f4db265.r2.dev` |
-| `TURSO_DATABASE_URL` | *(de Turso, libsql://...)* |
-| `TURSO_AUTH_TOKEN` | *(de Turso, eyJ...)* |
+| `IG_ACCESS_TOKEN` | Token de larga duración de la Graph API de Meta |
+| `IG_USER_ID` | ID de la cuenta de Instagram Business |
+| `GMAIL_APP_PASSWORD` | Contraseña de aplicación de Gmail (16 caracteres) |
+| `EMAIL_TO` | Email que recibe las notificaciones |
+| `R2_ACCOUNT_ID` | Account ID de Cloudflare |
+| `R2_ACCESS_KEY_ID` | Access Key de R2 |
+| `R2_SECRET_ACCESS_KEY` | Secret Key de R2 |
+| `R2_BUCKET_NAME` | Nombre del bucket (ej. `plm-clips`) |
+| `R2_PUBLIC_URL` | URL pública del bucket (`https://pub-....r2.dev`) |
+| `TURSO_DATABASE_URL` | URL de Turso (`libsql://...`) |
+| `TURSO_AUTH_TOKEN` | Token de Turso |
+| `YOUTUBE_COOKIES` | Cookies de YouTube en formato Netscape (exportadas de un navegador logueado en YouTube) |
 
-> `EMAIL_FROM` está hardcodeado en `config.py` como `albertalsegundo@gmail.com`
+> ⚠️ **Nunca pongas valores reales de secrets en este README ni en el código.** Este repo es público.
 
-### 4. Verificar que corra
-- Ir a pestaña **Actions** en tu repo
-- Ver el workflow "PLM Clips - Automated Reels"
-- Click "Run workflow" → elegir "midnight" → **Run workflow**
-- Ver logs en vivo (2-5 min)
-- Revisar emails: INTENTO → PUBLICADO con link al Reel
+### Cómo obtener YOUTUBE_COOKIES
+1. Instalá una extensión de navegador que exporte cookies en formato Netscape (por ejemplo "Get cookies.txt LOCALLY").
+2. Entrá a YouTube con tu cuenta y exportá las cookies de `youtube.com`.
+3. Pegá el contenido completo del archivo `.txt` como valor del secret `YOUTUBE_COOKIES`.
+
+Sin cookies, GitHub Actions recibe `Sign in to confirm you're not a bot` / HTTP 429 de YouTube.
+
+---
+
+## 🚀 Deploy
+
+```bash
+git clone https://github.com/plmclips123-code/plm-clips.git
+cd plm-clips
+# configurar los secrets en GitHub (tabla de arriba)
+```
+
+Luego en GitHub → pestaña **Actions** → workflow "PLM Clips - Automated Reels" → **Run workflow** → elegir `midnight` o `noon`.
+
+### Requisitos de infraestructura
+- **R2:** el bucket debe tener acceso público habilitado (r2.dev o dominio propio) y CORS permitido.
+- **Turso:** base de datos creada; las tablas se crean solas en la primera corrida.
+- **Instagram:** cuenta Business vinculada a una página de Facebook, token vigente (se renueva en Meta Developer).
 
 ---
 
 ## 🧪 Test local (sin publicar)
+
 ```bash
-cd C:\ffmpeg-bin\plm_clips
 pip install -r requirements.txt
 python -m src.main test
 ```
-Genera 4 clips en `clips/` y muestra logs. **No sube a Instagram ni R2.**
+Genera los clips en `clips/` y muestra logs. **No sube a Instagram ni R2.**
 
 ---
 
 ## 📂 Estructura del proyecto
 ```
-plm_clips/
+plm-clips/
 ├── .github/workflows/plm-clips.yml   # GitHub Actions (2 cron jobs)
 ├── src/
 │   ├── config.py         # Config + validación + detección GITHUB_ACTIONS
-│   ├── state.py          # SQLite local + Turso (libSQL) dual
+│   ├── state.py          # Turso (HTTP /v2/pipeline) + SQLite local
 │   ├── youtube.py        # yt-dlp: busca video válido del canal
 │   ├── clipper.py        # Descarga + ffmpeg: recorta 9:16 (60s c/u)
 │   ├── r2_uploader.py    # Sube a Cloudflare R2 → URL pública
 │   ├── instagram.py      # Graph API: contenedor → polling → publish → permalink
 │   ├── notifier.py       # Gmail SMTP: 4 tipos de email
-│   ├── main.py           # Orquestador: run_check(midnight|noon)
-│   └── __init__.py
+│   └── main.py           # Orquestador: run_check(midnight|noon)
 ├── requirements.txt
-├── .env                  # Solo local (NO se sube a GitHub)
-├── clips/                # Temp (se borra solo en GitHub Actions)
-└── logs/                 # Logs locales
+└── .env.example
 ```
 
 ---
 
 ## 🔧 Mantenimiento
 
-### Ver estado en BD
+### Ver estado en BD (Turso)
 ```bash
-# Local (SQLite)
-sqlite3 state.db "SELECT * FROM videos;"
-sqlite3 state.db "SELECT video_id, clip_number, status, instagram_permalink FROM clips;"
-
-# Turso (remoto)
 turso db shell plm-clips "SELECT * FROM videos;"
+turso db shell plm-clips "SELECT video_id, clip_number, status, attempt_count, instagram_permalink FROM clips;"
 ```
 
 ### Forzar re-ejecución manual
 GitHub Actions → PLM Clips - Automated Reels → Run workflow → midnight/noon
 
-### Logs
-- GitHub Actions: pestaña Actions → click en run → ver logs
-- Local: `logs/plm_clips.log`
-
-### Rotar token Instagram (expira 60 días)
-1. Meta Developer → App → Basic Display → Generate new token
-2. Actualizar secret `IG_ACCESS_TOKEN` en GitHub
-
----
-
-## ⚠️ Límites gratis (no te pases)
-
-| Servicio | Límite gratis | Qué pasa si te pasas |
-|----------|---------------|----------------------|
-| GitHub Actions | 2000 min/mes (repo público) | Se pausa hasta mes siguiente |
-| Cloudflare R2 | 10 GB almacenamiento, 10M req/mes | Cobro por exceso (~$0.015/GB) |
-| Turso | 9 GB, 1B reads, 10M writes/mes | Cobro por exceso |
-| Instagram Graph API | 200 publicaciones/día/usuario | Error 429 rate limit |
-| Gmail SMTP | ~500 emails/día | Error temporal |
-
-**Con 4 Reels/día = 120/mes → bien dentro de todos los límites.**
+### Rotar token Instagram (expira ~60 días)
+1. Meta Developer → App → generar nuevo token
+2. Actualizar el secret `IG_ACCESS_TOKEN` en GitHub
 
 ---
 
@@ -174,14 +145,8 @@ GitHub Actions → PLM Clips - Automated Reels → Run workflow → midnight/noo
 
 | Error | Causa | Solución |
 |-------|-------|----------|
-| `ffmpeg not found` | Solo pasa en local | Instalar ffmpeg y poner ruta en `.env` |
-| `Turso connection failed` | Credenciales mal copiadas | Revisar `TURSO_DATABASE_URL` y `TURSO_AUTH_TOKEN` |
-| `R2 upload failed` | Bucket no público / CORS | En R2: Settings → CORS → Allow * |
-| `Instagram token expired` | Token > 60 días | Generar nuevo en Meta Developer |
+| `No se pudo conectar a Turso` | URL/token mal copiados | Revisar secrets `TURSO_DATABASE_URL` y `TURSO_AUTH_TOKEN` |
+| `Sign in to confirm you're not a bot` / 429 | YouTube bloquea la IP de GitHub Actions | Revisar que `YOUTUBE_COOKIES` esté cargado y vigente |
+| `Error subiendo a R2` | Credenciales o bucket | Revisar secrets R2 y que el bucket sea público |
+| `Error creando contenedor` | URL de video no accesible o token vencido | Probar la URL pública del clip en el navegador |
 | `No video found` | Canal sin videos >3min | Esperar nuevo video o ver logs |
-| `SSL cert error` | Python requests | Ya fix: `verify=False` en instagram.py / r2_uploader.py |
-
----
-
-## 📄 Licencia
-Uso personal para @plmclips123. Código adaptado de componentes open source (yt-dlp, ffmpeg, libsql-client, boto3, requests).

@@ -30,8 +30,8 @@ class Config:
     CLIPS_DIR: Path = BASE_DIR / 'clips'
     LOGS_DIR: Path = BASE_DIR / 'logs'
     STATE_DB: Path = BASE_DIR / 'state.db'
-    FFMPEG_PATH: str = r'C:\\ffmpeg-bin\\ffmpeg-master-latest-win64-gpl\\bin\\ffmpeg.exe'
-    FFPROBE_PATH: str = r'C:\\ffmpeg-bin\\ffmpeg-master-latest-win64-gpl\\bin\\ffprobe.exe'
+    FFMPEG_PATH: str = os.getenv('FFMPEG_PATH', r'C:\ffmpeg-bin\ffmpeg-master-latest-win64-gpl\bin\ffmpeg.exe')
+    FFPROBE_PATH: str = os.getenv('FFPROBE_PATH', r'C:\ffmpeg-bin\ffmpeg-master-latest-win64-gpl\bin\ffprobe.exe')
     HASHTAGS: str = '#viral #plm #parenlamano'
     TIMEZONE: str = 'America/Argentina/Buenos_Aires'
     R2_ACCOUNT_ID: str = os.getenv('R2_ACCOUNT_ID', '')
@@ -45,7 +45,10 @@ class Config:
     TURSO_DATABASE_URL: str = os.getenv('TURSO_DATABASE_URL', '')
     TURSO_AUTH_TOKEN: str = os.getenv('TURSO_AUTH_TOKEN', '')
     TURSO_ENABLED: bool = bool(TURSO_DATABASE_URL and TURSO_AUTH_TOKEN)
-    
+
+    # Cookies de YouTube (opcional, requerido en GitHub Actions para evitar el bot check)
+    YOUTUBE_COOKIES: str = os.getenv('YOUTUBE_COOKIES', '')
+
     # Detectar si estamos en GitHub Actions
     GITHUB_ACTIONS: bool = os.getenv('GITHUB_ACTIONS', 'false').lower() == 'true'
 
@@ -59,9 +62,12 @@ class Config:
         if not cls.GITHUB_ACTIONS:
             if not cls.FFMPEG_PATH or not os.path.exists(cls.FFMPEG_PATH): errors.append('FFmpeg no encontrado en ' + cls.FFMPEG_PATH)
             if not cls.FFPROBE_PATH or not os.path.exists(cls.FFPROBE_PATH): errors.append('FFprobe no encontrado en ' + cls.FFPROBE_PATH)
-        # Validar Turso si está habilitado
-        if cls.TURSO_ENABLED and not (cls.TURSO_DATABASE_URL and cls.TURSO_AUTH_TOKEN):
-            errors.append('TURSO_DATABASE_URL y TURSO_AUTH_TOKEN requeridos si TURSO_ENABLED')
+        # En GitHub Actions el runner es efimero: Turso y R2 son obligatorios
+        if cls.GITHUB_ACTIONS:
+            if not cls.TURSO_ENABLED:
+                errors.append('TURSO_DATABASE_URL y TURSO_AUTH_TOKEN son obligatorios en GitHub Actions')
+            if not cls.R2_ENABLED:
+                errors.append('Variables R2_* son obligatorias en GitHub Actions')
         return errors
 
 

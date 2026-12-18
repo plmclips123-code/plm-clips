@@ -2,7 +2,6 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(__file__))
 
-import os
 import tempfile
 import subprocess
 import json
@@ -26,17 +25,23 @@ class ClipPlan:
 
 
 def calculate_clip_points(duration: float) -> List[ClipPlan]:
-    clips = []
+    """Calcula hasta 4 clips de 60s sin solaparse entre si"""
     clip_dur = config.CLIP_DURATION_SEC
-    start1 = config.CLIP_START_OFFSET_SEC
-    end1 = min(start1 + clip_dur, duration)
-    if end1 - start1 >= 15:
-        clips.append(ClipPlan(1, "clip_01", start1, end1))
-    for i, pct in enumerate([0.25, 0.50, 0.75], start=2):
-        start = duration * pct
+    candidates = [float(config.CLIP_START_OFFSET_SEC)] + [duration * pct for pct in (0.25, 0.50, 0.75)]
+    clips: List[ClipPlan] = []
+    occupied = []
+    for start in candidates:
+        start = max(0.0, min(start, duration - 15))
         end = min(start + clip_dur, duration)
-        if end - start >= 15:
-            clips.append(ClipPlan(i, "clip_{:02d}".format(i), start, end))
+        if end - start < 15:
+            continue
+        overlaps = any(start < o_end and end > o_start for o_start, o_end in occupied)
+        if overlaps:
+            logger.info("Clip candidato {:.0f}s-{:.0f}s descartado: se solapa con otro clip".format(start, end))
+            continue
+        occupied.append((start, end))
+        n = len(clips) + 1
+        clips.append(ClipPlan(n, "clip_{:02d}".format(n), start, end))
     return clips
 
 
@@ -50,18 +55,19 @@ def download_video(video_id: str, url: str) -> Optional[str]:
         "quiet": False,
         "nocheckcertificate": True,
         "extract_flat": False,
+        "retries": 5,
+        "fragment_retries": 5,
+        "socket_timeout": 30,
     }
-    # DEBUG: check if env var exists
+    # Cookies de YouTube (necesarias en GitHub Actions para evitar el bot check)
     youtube_cookies = os.environ.get("YOUTUBE_COOKIES")
-    logger.info("YOUTUBE_COOKIES env var: %s", "SET (len=%d)" % len(youtube_cookies) if youtube_cookies else "NOT SET")
-    # Use YouTube cookies from GitHub secret if available
+    logger.info("Cookies de YouTube: %s", "configuradas" if youtube_cookies else "NO configuradas")
     cookies_file = None
     if youtube_cookies:
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as tf:
             tf.write(youtube_cookies)
             cookies_file = tf.name
         ydl_opts["cookiefile"] = cookies_file
-        logger.info("Usando cookies de YouTube desde variable de entorno")
     logger.info("Descargando video {}...".format(video_id))
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -70,10 +76,10 @@ def download_video(video_id: str, url: str) -> Optional[str]:
         logger.error("Error descargando video: {}".format(e))
         return None
     finally:
-        if youtube_cookies and cookies_file:
+        if cookies_file:
             try:
                 os.unlink(cookies_file)
-            except:
+            except Exception:
                 pass
     for f in config.CLIPS_DIR.glob("{}_full.*".format(video_id)):
         if f.suffix in [".mp4", ".mkv", ".webm", ".mov"]:
@@ -152,15 +158,29 @@ def get_ffprobe_path() -> str:
     return config.FFPROBE_PATH
 
 
-def cleanup_local_files(video_id: str) -> int:
+def delete_full_video(video_id: str) -> int:
+    """Elimina el video completo descargado (los clips ya fueron generados)"""
     deleted = 0
-    clips_dir = config.CLIPS_DIR
-    for pattern in ["{}_full.*".format(video_id), "{}_clip_*.mp4".format(video_id)]:
-        for f in clips_dir.glob(pattern):
-            try:
-                f.unlink()
-                logger.info("Eliminado archivo local: {}".format(f))
-                deleted += 1
-            except Exception as e:
-                logger.warning("No se pudo eliminar {}: {}".format(f, e))
+    for f in config.CLIPS_DIR.glob("{}_full.*".format(video_id)):
+        try:
+            f.unlink()
+            logger.info("Eliminado video completo local: {}".format(f))
+            deleted += 1
+        except Exception as e:
+            logger.warning("No se pudo eliminar {}: {}".format(f, e))
     return deleted
+
+
+def delete_local_clip(file_path: str) -> bool:
+    """Elimina UN solo clip local (nunca los pendientes)"""
+    if not file_path:
+        return False
+    try:
+        p = Path(file_path)
+        if p.exists():
+            p.unlink()
+            logger.info("Eliminado clip local: {}".format(p))
+            return True
+    except Exception as e:
+        logger.warning("No se pudo eliminar {}: {}".format(file_path, e))
+    return False

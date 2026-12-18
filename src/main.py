@@ -2,21 +2,18 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(__file__))
 
-import sys
 import logging
-import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from typing import Optional
 
 from config import config
 from state import init_db, save_video, save_clips, get_pending_clips, update_clip_status, increment_clip_attempt, log_run_start, log_run_finish, get_latest_video
 from youtube import get_latest_video as yt_get_latest_video, VideoInfo
 from clipper import generate_clips
-from clipper import cleanup_local_files
+from clipper import delete_full_video, delete_local_clip
 from instagram import upload_reel, InstagramAPIError
 from notifier import notify_attempt, notify_error, notify_success, notify_summary
-from r2_uploader import upload_clip_to_r2
+from r2_uploader import upload_clip_to_r2, delete_clip_from_r2
 
 # Configurar logging
 config.LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -63,8 +60,17 @@ def run_check(run_type):
         if is_new_video:
             logger.info('Video NUEVO detectado: {}'.format(video_info.video_id))
             clips = generate_clips(video_info.video_id, video_info.url, video_info.duration_sec)
-            save_video(video_info.video_id, video_info.title, video_info.duration_sec, clips[0]['file_path'].replace('_clip_01.mp4', '_full.mp4'))
+            full_path = clips[0]['file_path'].replace('_clip_01.mp4', '_full.mp4')
+            save_video(video_info.video_id, video_info.title, video_info.duration_sec, full_path)
+            # Subir TODOS los clips a R2 ahora: el runner de GitHub es efimero y en el
+            # proximo chequeo (12h despues) los clips ya no existen en disco local.
+            for c in clips:
+                url = upload_clip_to_r2(c['file_path'], video_info.video_id, c['clip_number'])
+                if not url:
+                    raise RuntimeError('No se pudo subir el clip {} a R2'.format(c['clip_number']))
+                c['r2_url'] = url
             save_clips(video_info.video_id, clips)
+            delete_full_video(video_info.video_id)
             # Obtener clips con IDs de la BD
             pending = get_pending_clips(video_info.video_id, limit=2)
         else:
@@ -81,17 +87,22 @@ def run_check(run_type):
 
         for clip in pending:
             clips_attempted += 1
-            clip_id = clip.get('id')
             notify_attempt(video_info.video_id, clip['clip_number'], clip['clip_name'], run_type)
             update_clip_status(clip['id'], 'uploading')
             increment_clip_attempt(clip['id'])
 
             try:
                 caption = '{} {}'.format(video_info.title[:100], config.HASHTAGS)
-                logger.info('Subiendo clip a Cloudflare R2...')
-                public_url = upload_clip_to_r2(clip['file_path'], video_info.video_id, clip['clip_number'])
+                public_url = clip.get('r2_url')
                 if not public_url:
-                    raise InstagramAPIError('No se pudo subir clip a R2 (R2 no configurado o error)')
+                    # Compatibilidad con clips viejos guardados sin URL de R2
+                    local_path = clip.get('file_path')
+                    if not local_path or not os.path.exists(local_path):
+                        raise InstagramAPIError('El clip no tiene URL en R2 y no existe el archivo local')
+                    logger.info('Clip sin URL en R2, subiendo desde archivo local...')
+                    public_url = upload_clip_to_r2(local_path, video_info.video_id, clip['clip_number'])
+                    if not public_url:
+                        raise InstagramAPIError('No se pudo subir clip a R2')
                 logger.info('Publicando Reel en Instagram...')
                 result = upload_reel(public_url, caption, config.IG_ACCESS_TOKEN, config.IG_USER_ID)
                 media_id = result['media_id']
@@ -100,8 +111,9 @@ def run_check(run_type):
                 clips_posted += 1
                 notify_success(video_info.video_id, clip['clip_number'], clip['clip_name'], media_id, permalink, run_type)
                 logger.info('Clip {} PUBLICADO: {}'.format(clip['clip_number'], permalink))
-                # Limpiar archivos locales despues de subida exitosa
-                cleanup_local_files(video_info.video_id)
+                # Limpiar SOLO el clip publicado (los clips pendientes se necesitan en el proximo chequeo)
+                delete_local_clip(clip.get('file_path'))
+                delete_clip_from_r2(video_info.video_id, clip.get('file_path') or '')
             except InstagramAPIError as e:
                 clips_failed += 1
                 error_str = str(e)
@@ -161,6 +173,8 @@ if __name__ == '__main__':
             run_noon()
         else:
             logger.error('Uso: python -m src.main [midnight|noon|test]')
+            sys.exit(1)
     else:
         logger.error('Uso: python -m src.main [midnight|noon|test]')
-
+        sys.exit(1)
+    sys.exit(0)

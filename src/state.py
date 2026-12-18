@@ -2,120 +2,166 @@ import sys
 import os
 sys.path.insert(0, os.path.dirname(__file__))
 
-import json
-import time
+import base64
 import logging
-from datetime import datetime
-from typing import Optional, List, Dict, Any
+import sqlite3
 import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+import requests
 
 from config import config
 
-# Cliente Turso (libSQL) - compatible con SQLite API
-try:
-     import libsql_client
-     TURSO_AVAILABLE = True
-except ImportError:
-     TURSO_AVAILABLE = False
-import sqlite3
+logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
+_local_db_path = config.STATE_DB
+
+MAX_CLIP_ATTEMPTS = 3
 
 
-def _normalize_turso_url(url: str) -> str:
-    """Normaliza URL de Turso para libsql_client. Convierte wss:// o https:// a libsql://"""
-    if not url: return url
-    if url.startswith("wss://"): return "libsql://" + url[6:]
-    if url.startswith("https://"): return "libsql://" + url[8:]
-    if url.startswith("http://"): return "libsql://" + url[7:]
-    if url.startswith("libsql://"): return url
-    return url
+# ============================================================
+# TURSO (API HTTP oficial /v2/pipeline)
+# ============================================================
+
+def _turso_pipeline_url() -> str:
+    """Convierte la URL de Turso (libsql://, wss://, https://) al endpoint HTTP /v2/pipeline"""
+    url = (config.TURSO_DATABASE_URL or "").strip().rstrip("/")
+    for prefix in ("libsql://", "https://", "http://", "wss://", "ws://"):
+        if url.startswith(prefix):
+            url = url[len(prefix):]
+            break
+    if url.endswith("/v2/pipeline"):
+        return "https://" + url
+    return "https://" + url + "/v2/pipeline"
 
 
-def get_turso_client():
-    """Crea cliente HTTP para Turso (libSQL over HTTP)"""
+def _to_arg(value: Any) -> Dict:
+    """Convierte un valor Python al formato de argumento de Turso"""
+    if value is None:
+        return {"type": "null"}
+    if isinstance(value, bool):
+        return {"type": "integer", "value": "1" if value else "0"}
+    if isinstance(value, int):
+        return {"type": "integer", "value": str(value)}
+    if isinstance(value, float):
+        return {"type": "float", "value": value}
+    if isinstance(value, (bytes, bytearray)):
+        return {"type": "blob", "base64": base64.b64encode(bytes(value)).decode("ascii")}
+    return {"type": "text", "value": str(value)}
+
+
+def _from_value(cell: Dict) -> Any:
+    """Convierte un valor de respuesta de Turso a un valor Python"""
+    cell_type = cell.get("type")
+    if cell_type == "null":
+        return None
+    if cell_type == "integer":
+        return int(cell.get("value"))
+    if cell_type == "float":
+        return float(cell.get("value"))
+    if cell_type == "blob":
+        return base64.b64decode(cell.get("base64", ""))
+    return cell.get("value")
+
+
+def _turso_request(requests_payload: List[Dict], max_retries: int = 3,
+                   base_delay: float = 1.0, retry: bool = True) -> List[Dict]:
+    """Envia un pipeline de requests a Turso y devuelve las respuestas 'ok'"""
     if not config.TURSO_ENABLED:
         raise RuntimeError("Turso no configurado: faltan TURSO_DATABASE_URL y TURSO_AUTH_TOKEN")
-    return libsql_client.create_client_sync(
-        url=_normalize_turso_url(config.TURSO_DATABASE_URL),
-        auth_token=config.TURSO_AUTH_TOKEN
-    )
 
-
-def get_turso_client_with_retry(max_retries: int = 3, base_delay: float = 1.0):
-    """Crea cliente Turso con reintentos exponenciales"""
+    url = _turso_pipeline_url()
+    headers = {
+        "Authorization": "Bearer " + config.TURSO_AUTH_TOKEN,
+        "Content-Type": "application/json",
+    }
+    attempts = max_retries if retry else 1
     last_error = None
-    for attempt in range(max_retries):
+    for attempt in range(attempts):
         try:
-            client = get_turso_client()
-            client.execute("SELECT 1")
-            return client
+            resp = requests.post(url, headers=headers, json={"requests": requests_payload}, timeout=30)
+            if resp.status_code >= 400:
+                raise RuntimeError("Turso HTTP {}: {}".format(resp.status_code, resp.text[:300]))
+            data = resp.json()
+            results = []
+            for item in data.get("results", []):
+                if item.get("type") != "ok":
+                    err = item.get("error", {})
+                    raise RuntimeError("Turso error: {}".format(err.get("message", item)))
+                results.append(item.get("response", {}))
+            return results
         except Exception as e:
             last_error = e
-            delay = base_delay * (2 ** attempt)
-            logging.getLogger(__name__).warning(f"Intento {attempt + 1}/{max_retries} fallido conectando a Turso: {e}. Reintentando en {delay}s...")
-            time.sleep(delay)
-    raise RuntimeError(f"No se pudo conectar a Turso tras {max_retries} intentos: {last_error}")
+            if attempt < attempts - 1:
+                delay = base_delay * (2 ** attempt)
+                logger.warning("Turso fallo (intento %d/%d): %s. Reintentando en %ss...",
+                               attempt + 1, attempts, e, delay)
+                time.sleep(delay)
+    raise RuntimeError("Turso no disponible tras {} intentos: {}".format(attempts, last_error))
 
 
-def execute_sql(sql, params=()):
+def execute_sql(sql: str, params=()) -> List[Dict]:
     """Ejecuta SQL en Turso y retorna lista de dicts"""
-    client = get_turso_client_with_retry()
-    result = client.execute(sql, params)
-    columns = result.columns if hasattr(result, "columns") else []
+    stmt: Dict = {"sql": sql}
+    if params:
+        stmt["args"] = [_to_arg(p) for p in params]
+    results = _turso_request([
+        {"type": "execute", "stmt": stmt},
+        {"type": "close"},
+    ])
+    result = results[0].get("result", {}) if results else {}
+    columns = [c.get("name") for c in result.get("cols", [])]
     rows = []
-    for row in result.rows:
+    for row in result.get("rows", []):
+        values = [_from_value(cell) for cell in row]
         if columns:
-            rows.append(dict(zip(columns, row)))
+            rows.append(dict(zip(columns, values)))
         else:
-            rows.append(row)
-    client.close()
+            rows.append(values)
     return rows
 
 
-def execute_sql_single(sql, params=()):
-    """Ejecuta SQL y retorna un solo dict o None"""
+def execute_sql_single(sql: str, params=()) -> Optional[Dict]:
+    """Ejecuta SQL en Turso y retorna un solo dict o None"""
     rows = execute_sql(sql, params)
     return rows[0] if rows else None
 
 
-def execute_sql_write(sql, params=()):
-    """Ejecuta INSERT/UPDATE/DELETE en Turso"""
-    client = get_turso_client_with_retry()
-    result = client.execute(sql, params)
-    client.close()
-    return 0
+def execute_sql_write(sql: str, params=(), retry: bool = True) -> Optional[int]:
+    """Ejecuta INSERT/UPDATE/DELETE en Turso y retorna last_insert_rowid (o None)"""
+    stmt: Dict = {"sql": sql}
+    if params:
+        stmt["args"] = [_to_arg(p) for p in params]
+    results = _turso_request([
+        {"type": "execute", "stmt": stmt},
+        {"type": "close"},
+    ], retry=retry)
+    result = results[0].get("result", {}) if results else {}
+    last_id = result.get("last_insert_rowid")
+    try:
+        return int(last_id) if last_id is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
-def execute_sql_write_with_retry(sql, params=(), max_retries: int = 3):
-    """Ejecuta escritura con reintentos"""
-    last_error = None
-    for attempt in range(max_retries):
-        try:
-            return execute_sql_write(sql, params)
-        except Exception as e:
-            last_error = e
-            delay = 1.0 * (2 ** attempt)
-            logging.getLogger(__name__).warning(f"Escritura fallida (intento {attempt + 1}/{max_retries}): {e}. Reintentando en {delay}s...")
-            time.sleep(delay)
-    raise RuntimeError(f"Escritura fallida tras {max_retries} intentos: {last_error}")
-
-
-# Fallback a SQLite local (para desarrollo local)
-_local_db_path = config.STATE_DB
-
-from contextlib import contextmanager
+# ============================================================
+# SQLITE LOCAL (fallback para desarrollo local)
+# ============================================================
 
 @contextmanager
 def get_local_db():
-     _local_db_path.parent.mkdir(parents=True, exist_ok=True)
-     conn = sqlite3.connect(_local_db_path, check_same_thread=False)
-     conn.row_factory = sqlite3.Row
-     try:
-         yield conn
-         conn.commit()
-     finally:
-         conn.close()
+    _local_db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(_local_db_path, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # ============================================================
@@ -141,6 +187,7 @@ def _init_turso():
             end_sec REAL NOT NULL,
             file_path TEXT NOT NULL,
             file_size_mb REAL,
+            r2_url TEXT,
             status TEXT NOT NULL DEFAULT 'pending',
             attempt_count INTEGER NOT NULL DEFAULT 0,
             instagram_media_id TEXT,
@@ -164,7 +211,12 @@ def _init_turso():
         )""",
     ]
     for stmt in statements:
-        execute_sql_write_with_retry(stmt)
+        execute_sql_write(stmt)
+    # Migracion para bases ya creadas sin la columna r2_url
+    try:
+        execute_sql_write("ALTER TABLE clips ADD COLUMN r2_url TEXT", retry=False)
+    except Exception:
+        pass
 
 
 def _init_sqlite(conn):
@@ -187,6 +239,7 @@ def _init_sqlite(conn):
             end_sec REAL NOT NULL,
             file_path TEXT NOT NULL,
             file_size_mb REAL,
+            r2_url TEXT,
             status TEXT NOT NULL DEFAULT 'pending',
             attempt_count INTEGER NOT NULL DEFAULT 0,
             instagram_media_id TEXT,
@@ -209,6 +262,10 @@ def _init_sqlite(conn):
             finished_at TEXT
         );
     """)
+    # Migracion para bases ya creadas sin la columna r2_url
+    columns = [r[1] for r in cursor.execute("PRAGMA table_info(clips)").fetchall()]
+    if "r2_url" not in columns:
+        cursor.execute("ALTER TABLE clips ADD COLUMN r2_url TEXT")
 
 
 def init_db():
@@ -216,24 +273,28 @@ def init_db():
     if config.TURSO_ENABLED:
         try:
             _init_turso()
-            logging.getLogger(__name__).info('Base de datos inicializada en Turso')
+            logger.info('Base de datos inicializada en Turso')
         except Exception as e:
-            logging.getLogger(__name__).error(f"Fallo al inicializar Turso: {e}. Usando SQLite local como fallback.")
+            if config.GITHUB_ACTIONS:
+                # En GitHub Actions no se puede usar SQLite local: el runner es efimero
+                # y se volverian a publicar los mismos clips en cada corrida.
+                raise RuntimeError('No se pudo conectar a Turso: {}'.format(e))
+            logger.error("Fallo al inicializar Turso: %s. Usando SQLite local como fallback.", e)
             with get_local_db() as conn:
                 _init_sqlite(conn)
-            logging.getLogger(__name__).info(f'Base de datos inicializada en SQLite local (fallback): {config.STATE_DB}')
+            logger.info('Base de datos inicializada en SQLite local (fallback): {}'.format(config.STATE_DB))
             config.TURSO_ENABLED = False
     else:
         with get_local_db() as conn:
             _init_sqlite(conn)
-        logging.getLogger(__name__).info('Base de datos inicializada en SQLite local: {}'.format(config.STATE_DB))
+        logger.info('Base de datos inicializada en SQLite local: {}'.format(config.STATE_DB))
 
 
 def save_video(video_id: str, title: str, duration_sec: int, full_video_path: str):
     """Guarda o actualiza info del video"""
     now = datetime.now().isoformat()
     if config.TURSO_ENABLED:
-        execute_sql_write_with_retry(
+        execute_sql_write(
             """INSERT OR REPLACE INTO videos (video_id, title, duration_sec, full_video_path, created_at)
                VALUES (?, ?, ?, ?, ?)""",
             (video_id, title, duration_sec, full_video_path, now)
@@ -272,40 +333,50 @@ def save_clips(video_id: str, clips: List[Dict]):
     now = datetime.now().isoformat()
     if config.TURSO_ENABLED:
         for clip in clips:
-            execute_sql_write_with_retry(
-                """INSERT INTO clips (video_id, clip_number, clip_name, start_sec, end_sec, file_path, file_size_mb, status, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+            execute_sql_write(
+                """INSERT INTO clips (video_id, clip_number, clip_name, start_sec, end_sec, file_path, file_size_mb, r2_url, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
                 (video_id, clip['clip_number'], clip['clip_name'], clip['start_sec'], clip['end_sec'],
-                 clip['file_path'], clip.get('file_size_mb', 0), now)
+                 clip['file_path'], clip.get('file_size_mb', 0), clip.get('r2_url'), now)
             )
     else:
         with get_local_db() as conn:
             for clip in clips:
                 conn.execute(
-                    """INSERT INTO clips (video_id, clip_number, clip_name, start_sec, end_sec, file_path, file_size_mb, status, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+                    """INSERT INTO clips (video_id, clip_number, clip_name, start_sec, end_sec, file_path, file_size_mb, r2_url, status, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
                     (video_id, clip['clip_number'], clip['clip_name'], clip['start_sec'], clip['end_sec'],
-                     clip['file_path'], clip.get('file_size_mb', 0), now)
+                     clip['file_path'], clip.get('file_size_mb', 0), clip.get('r2_url'), now)
                 )
 
 
 def get_pending_clips(video_id: str, limit: int = 2) -> List[Dict]:
-    """Obtiene clips pendientes de publicar (por numero ascendente)"""
+    """Obtiene clips a publicar: pendientes o fallidos con intentos disponibles (por numero ascendente)"""
     if config.TURSO_ENABLED:
-        rows = execute_sql(
-            """SELECT * FROM clips WHERE video_id = ? AND status = 'pending'
+        return execute_sql(
+            """SELECT * FROM clips
+               WHERE video_id = ? AND status IN ('pending', 'failed') AND attempt_count < ?
                ORDER BY clip_number ASC LIMIT ?""",
-            (video_id, limit)
+            (video_id, MAX_CLIP_ATTEMPTS, limit)
         )
-        return rows
     else:
         with get_local_db() as conn:
             rows = conn.execute(
-                """SELECT * FROM clips WHERE video_id = ? AND status = 'pending'
+                """SELECT * FROM clips
+                   WHERE video_id = ? AND status IN ('pending', 'failed') AND attempt_count < ?
                    ORDER BY clip_number ASC LIMIT ?""",
-                (video_id, limit)
+                (video_id, MAX_CLIP_ATTEMPTS, limit)
             ).fetchall()
             return [dict(r) for r in rows]
+
+
+def update_clip_r2_url(clip_id: int, r2_url: str):
+    """Guarda la URL publica del clip en R2"""
+    if config.TURSO_ENABLED:
+        execute_sql_write("UPDATE clips SET r2_url = ? WHERE id = ?", (r2_url, clip_id))
+    else:
+        with get_local_db() as conn:
+            conn.execute("UPDATE clips SET r2_url = ? WHERE id = ?", (r2_url, clip_id))
 
 
 def get_posted_clips_count(video_id: str) -> int:
@@ -342,24 +413,19 @@ def get_all_clips_for_video(video_id: str) -> List[Dict]:
 
 
 def update_clip_status(clip_id: int, status: str, instagram_media_id: str = None,
-                        instagram_permalink: str = None, error_message: str = None):
+                       instagram_permalink: str = None, error_message: str = None):
     """Actualiza el estado de un clip"""
     now = datetime.now().isoformat()
     if config.TURSO_ENABLED:
         if status == 'posted':
-            execute_sql_write_with_retry(
+            execute_sql_write(
                 """UPDATE clips SET status = ?, instagram_media_id = ?, instagram_permalink = ?,
                    posted_at = ?, error_message = ? WHERE id = ?""",
                 (status, instagram_media_id, instagram_permalink, now, error_message, clip_id)
             )
-        elif status == 'failed':
-            execute_sql_write_with_retry(
-                """UPDATE clips SET status = ?, error_message = ? WHERE id = ?""",
-                (status, error_message, clip_id)
-            )
         else:
-            execute_sql_write_with_retry(
-                """UPDATE clips SET status = ?, error_message = ? WHERE id = ?""",
+            execute_sql_write(
+                "UPDATE clips SET status = ?, error_message = ? WHERE id = ?",
                 (status, error_message, clip_id)
             )
     else:
@@ -370,14 +436,9 @@ def update_clip_status(clip_id: int, status: str, instagram_media_id: str = None
                        posted_at = ?, error_message = ? WHERE id = ?""",
                     (status, instagram_media_id, instagram_permalink, now, error_message, clip_id)
                 )
-            elif status == 'failed':
-                conn.execute(
-                    """UPDATE clips SET status = ?, error_message = ? WHERE id = ?""",
-                    (status, error_message, clip_id)
-                )
             else:
                 conn.execute(
-                    """UPDATE clips SET status = ?, error_message = ? WHERE id = ?""",
+                    "UPDATE clips SET status = ?, error_message = ? WHERE id = ?",
                     (status, error_message, clip_id)
                 )
 
@@ -385,37 +446,36 @@ def update_clip_status(clip_id: int, status: str, instagram_media_id: str = None
 def increment_clip_attempt(clip_id: int):
     """Incrementa contador de intentos de publicacion"""
     if config.TURSO_ENABLED:
-        execute_sql_write_with_retry("UPDATE clips SET attempt_count = attempt_count + 1 WHERE id = ?", (clip_id,))
+        execute_sql_write("UPDATE clips SET attempt_count = attempt_count + 1 WHERE id = ?", (clip_id,))
     else:
         with get_local_db() as conn:
             conn.execute("UPDATE clips SET attempt_count = attempt_count + 1 WHERE id = ?", (clip_id,))
 
 
-def log_run_start(run_type: str) -> int:
+def log_run_start(run_type: str, video_id: str = None) -> int:
     """Registra inicio de chequeo y retorna run_id"""
     now = datetime.now().isoformat()
     if config.TURSO_ENABLED:
-        execute_sql_write_with_retry(
-            "INSERT INTO runs (run_type, started_at) VALUES (?, ?)",
-            (run_type, now)
+        last_id = execute_sql_write(
+            "INSERT INTO runs (run_type, video_id, started_at) VALUES (?, ?, ?)",
+            (run_type, video_id, now)
         )
-        row = execute_sql_single("SELECT last_insert_rowid() as id")
-        return row['id'] if row else 0
+        return last_id if last_id is not None else 0
     else:
         with get_local_db() as conn:
             cursor = conn.execute(
-                "INSERT INTO runs (run_type, started_at) VALUES (?, ?)",
-                (run_type, now)
+                "INSERT INTO runs (run_type, video_id, started_at) VALUES (?, ?, ?)",
+                (run_type, video_id, now)
             )
             return cursor.lastrowid
 
 
 def log_run_finish(run_id: int, clips_attempted: int, clips_posted: int, clips_failed: int,
-                    error_message: str = None):
+                   error_message: str = None):
     """Registra fin de chequeo"""
     now = datetime.now().isoformat()
     if config.TURSO_ENABLED:
-        execute_sql_write_with_retry(
+        execute_sql_write(
             """UPDATE runs SET clips_attempted = ?, clips_posted = ?, clips_failed = ?,
                error_message = ?, finished_at = ? WHERE id = ?""",
             (clips_attempted, clips_posted, clips_failed, error_message, now, run_id)
