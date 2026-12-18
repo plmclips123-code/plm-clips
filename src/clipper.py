@@ -5,6 +5,8 @@ sys.path.insert(0, os.path.dirname(__file__))
 import tempfile
 import subprocess
 import json
+import base64
+import re
 import logging
 import yt_dlp
 from pathlib import Path
@@ -45,6 +47,150 @@ def calculate_clip_points(duration: float) -> List[ClipPlan]:
     return clips
 
 
+NETSCAPE_HEADER = "# Netscape HTTP Cookie File\n# Generado por plm-clips. No editar.\n\n"
+
+
+def _cookie_line(domain, path, secure, expires, name, value, http_only=False):
+    domain = str(domain or ".youtube.com").strip()
+    if not domain.startswith("."):
+        domain = "." + domain
+    path = str(path or "/").strip() or "/"
+    try:
+        expires = int(float(expires)) if expires else 0
+    except Exception:
+        expires = 0
+    name = str(name).strip()
+    value = str(value).strip()
+    prefix = "#HttpOnly_" if http_only else ""
+    return "{}{}\t{}\t{}\t{}\t{}\t{}\t{}".format(
+        prefix, domain, "TRUE" if domain.startswith(".") else "FALSE", path,
+        "TRUE" if secure else "FALSE", expires, name, value)
+
+
+def _cookies_from_json(text):
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None
+    items = None
+    if isinstance(data, dict):
+        if isinstance(data.get("cookies"), list):
+            items = data["cookies"]
+        elif data and all(isinstance(v, str) for v in data.values()):
+            items = [{"name": k, "value": v} for k, v in data.items()]
+    elif isinstance(data, list):
+        items = data
+    if not items:
+        return None
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        value = item.get("value")
+        if not name or value is None:
+            continue
+        expires = item.get("expirationDate", item.get("expires", item.get("expiry", 0)))
+        result.append(_cookie_line(
+            item.get("domain") or ".youtube.com",
+            item.get("path") or "/",
+            bool(item.get("secure", True)),
+            expires,
+            name,
+            value,
+            bool(item.get("httpOnly", item.get("httponly", False))),
+        ))
+    return result or None
+
+
+def _cookies_from_header(text):
+    result = []
+    for chunk in re.split(r"[;\n\r]+", text):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if chunk.lower().startswith("cookie:"):
+            chunk = chunk[7:].strip()
+        if "=" not in chunk:
+            continue
+        name, value = chunk.split("=", 1)
+        name = name.strip()
+        value = value.strip().strip('"')
+        if not name or any(c.isspace() for c in name):
+            continue
+        result.append(_cookie_line(".youtube.com", "/", True, 0, name, value))
+    return result or None
+
+
+def _try_base64(text):
+    compact = re.sub(r"\s+", "", text)
+    if len(compact) < 16 or not re.fullmatch(r"[A-Za-z0-9+/=_-]+", compact):
+        return None
+    try:
+        padded = compact + "=" * (-len(compact) % 4)
+        decoded = base64.b64decode(padded, altchars=b"-_" if ("-" in compact or "_" in compact) else None).decode("utf-8")
+    except Exception:
+        return None
+    if "\t" in decoded or "#" in decoded or decoded.lstrip()[:1] in "[{":
+        return decoded
+    return None
+
+
+def normalize_cookies(raw: str) -> Optional[str]:
+    """Convierte cookies en cualquier formato comun (Netscape, JSON, cabecera, base64) a formato Netscape."""
+    if not raw:
+        return None
+    if "\x00" in raw:
+        raw = raw.replace("\x00", "")
+    text = raw.strip().lstrip("\ufeff")
+    if text[:1] == '"':
+        try:
+            decoded = json.loads(text)
+            if isinstance(decoded, str):
+                text = decoded.strip()
+        except Exception:
+            pass
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    if "\n" not in text and "\\n" in text:
+        text = text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", "\t")
+    if "\t" not in text and not text.startswith("#") and "\n" not in text:
+        decoded = _try_base64(text)
+        if decoded:
+            text = decoded.strip()
+    if text[:1] in "[{":
+        entries = _cookies_from_json(text)
+        if entries:
+            return NETSCAPE_HEADER + "\n".join(entries) + "\n"
+    entries = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        http_only = s.startswith("#HttpOnly_")
+        if http_only:
+            s = s[len("#HttpOnly_"):]
+        elif s.startswith("#"):
+            continue
+        parts = s.split("\t")
+        if len(parts) != 7:
+            spaced = s.split()
+            if (len(spaced) == 7 and spaced[1].upper() in ("TRUE", "FALSE")
+                    and spaced[3].upper() in ("TRUE", "FALSE") and spaced[4].isdigit()):
+                parts = spaced
+        if len(parts) == 6 and parts[1].startswith("/"):
+            parts = [parts[0], "TRUE" if parts[0].startswith(".") else "FALSE"] + parts[1:]
+        if len(parts) == 7:
+            entries.append(_cookie_line(parts[0], parts[2], parts[3].upper() == "TRUE", parts[4], parts[5], parts[6], http_only))
+    if entries:
+        return NETSCAPE_HEADER + "\n".join(entries) + "\n"
+    if "=" in text:
+        entries = _cookies_from_header(text)
+        if entries:
+            return NETSCAPE_HEADER + "\n".join(entries) + "\n"
+    return None
+
+
 def download_video(video_id: str, url: str) -> Optional[str]:
     config.CLIPS_DIR.mkdir(parents=True, exist_ok=True)
     output_template = str(config.CLIPS_DIR / "{}_full.%(ext)s".format(video_id))
@@ -60,14 +206,23 @@ def download_video(video_id: str, url: str) -> Optional[str]:
         "socket_timeout": 30,
     }
     # Cookies de YouTube (necesarias en GitHub Actions para evitar el bot check)
-    youtube_cookies = os.environ.get("YOUTUBE_COOKIES")
-    logger.info("Cookies de YouTube: %s", "configuradas" if youtube_cookies else "NO configuradas")
+    raw_cookies = os.environ.get("YOUTUBE_COOKIES", "")
+    cookies_text = normalize_cookies(raw_cookies) if raw_cookies else None
     cookies_file = None
-    if youtube_cookies:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as tf:
-            tf.write(youtube_cookies)
+    if cookies_text:
+        count = sum(1 for l in cookies_text.splitlines() if "\t" in l)
+        logger.info("Cookies de YouTube: %d cookies cargadas", count)
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8", newline="\n") as tf:
+            tf.write(cookies_text)
             cookies_file = tf.name
         ydl_opts["cookiefile"] = cookies_file
+    elif raw_cookies:
+        first = raw_cookies.strip()[:1]
+        shape = first if first in "[{\"#" else "otro"
+        logger.warning("YOUTUBE_COOKIES no se pudo interpretar (largo=%d, lineas=%d, tabs=%s, inicia=%s). Se intenta sin cookies.",
+                       len(raw_cookies), raw_cookies.count("\n") + 1, "\t" in raw_cookies, shape)
+    else:
+        logger.info("Cookies de YouTube: NO configuradas")
     logger.info("Descargando video {}...".format(video_id))
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:

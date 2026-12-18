@@ -74,6 +74,8 @@ Para un video de duración `D` segundos:
 2. Entrá a YouTube con tu cuenta y exportá las cookies de `youtube.com`.
 3. Pegá el contenido completo del archivo `.txt` como valor del secret `YOUTUBE_COOKIES`.
 
+El sistema acepta varios formatos y los convierte solo: archivo Netscape (con o sin cabecera), JSON exportado por extensiones (Cookie-Editor, Playwright), cabecera `Cookie: nombre=valor; ...`, o base64 de cualquiera de esos.
+
 Sin cookies, GitHub Actions recibe `Sign in to confirm you're not a bot` / HTTP 429 de YouTube.
 
 ---
